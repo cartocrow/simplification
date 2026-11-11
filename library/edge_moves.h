@@ -4,7 +4,7 @@
 
 namespace cartocrow::simplification::em {
 
-	inline Debug<-1> debug; // disabled debugging output
+	inline Debug<2> debug; // disabled debugging output
 
 	template<typename Edge_handle>
 	inline Edge_handle safe_next(Edge_handle e) {
@@ -630,22 +630,40 @@ namespace cartocrow::simplification::em {
 
 		std::optional<std::pair<Point<Kernel>, Point<Kernel>>> end_positions_for(const Number<Kernel> area) const {
 
-			Vector<Inexact> movedir = move_direction();
-			Number<Inexact> len = base_length();
-			Number<Inexact> end_len = end_length();
-			Vector<Inexact> startTrackVec = approximate(source_move());
-			Vector<Inexact> endTrackVec = approximate(target_move());
-			Number<Inexact> lim_dist = CGAL::scalar_product(movedir, endTrackVec);
-			Number<Inexact> r = (end_len - len) / lim_dist;
-
-			// movearea = d * (len + d * r / 2)
-			//          = d * len + d^2 * r/2
-			Number<Inexact> d = utils::solveQuadraticEquationForSmallestPositive(r / 2.0, len, -approximate(area));
-			if (d <= 0) {
+			Number<Kernel> max = swept_area();
+			if (safe_test::close(area, max)) {
+				return std::pair<Point<Kernel>, Point<Kernel>>(source_destination(), target_destination());
+			}
+			else if (area > max) {
 				return std::nullopt;
 			}
-			Number<Inexact> ratio = CGAL::min(1.0, d / lim_dist);
-			return std::pair<Point<Kernel>, Point<Kernel>>(source() + convert_kernel<Kernel>(ratio * startTrackVec), target() + convert_kernel<Kernel>(ratio * endTrackVec));
+
+			Vector<Kernel> base = target() - source();
+			Vector<Kernel> src_move = source_move();
+			Vector<Kernel> tar_move = target_move();
+
+			// area of the parallellogram if tarmove was actually same as srcmove
+			Number<Kernel> par_area = CGAL::abs(CGAL::determinant(src_move, base)); 
+
+			Number<Kernel> ratio;
+			if (src_move == tar_move) {
+				// they are the same, so moving less just reduces swept area linearly
+				ratio = area / par_area;
+			}
+			else {
+				// the triangle that is the difference between the parallellogram mentioned above and the actual trapezoid
+				// the base of this triangle is (tarmove - srcmove) * base / baselength
+				// its height of this triangle == the height of the parallellogram
+				//   so, pararea / baselength. 
+				// so, the compensation triangle has area 1/2 * height * trianglebase = 1/2 * pararea * <(tarmove-srcmove) * base> / baselength^2
+				// the latter is simply the innerproduct of base with itself
+				Number<Kernel> trap_compensate = par_area * CGAL::scalar_product(tar_move - src_move, base) / (2 * CGAL::scalar_product(base, base)); 
+
+				Number<Inexact> ratio_inexact = utils::solveQuadraticEquationForSmallestPositive(approximate(trap_compensate), approximate(par_area), -approximate(area));
+				ratio = convert_kernel<Kernel>(ratio_inexact);
+			}
+
+			return std::pair<Point<Kernel>, Point<Kernel>>(source() + ratio * src_move, target() + ratio * tar_move);
 		}
 	};
 
@@ -1239,102 +1257,102 @@ namespace cartocrow::simplification::em {
 				Path_data& pdata = data_traits.data(e->path());
 
 				// left check
-				if (edata.left.contractable()) {
-					if (edata.left.is_blocked()) {
-						if (queue.contains(&edata.left)) {
+				if (edata.left->contractable()) {
+					if (edata.left->is_blocked()) {
+						if (queue.contains(edata.left)) {
 							std::cout << "! move in queue that is blocked: left move for " << *e << std::endl;
 							correct_state = false;
 						}
 
-						for (Edge_handle b : edata.left.blocked_by) {
+						for (Edge_handle b : edata.left->blocked_by) {
 							Edge_data& bdata = data_traits.data(b);
-							if (std::find(bdata.blocking.begin(), bdata.blocking.end(), &edata.left) == bdata.blocking.end()) {
+							if (std::find(bdata.blocking.begin(), bdata.blocking.end(), edata.left) == bdata.blocking.end()) {
 								std::cout << "! left move for edge " << *e << " says its blocked by edge" << *b << ", but is not in its blocking list" << std::endl;
 								correct_state = false;
 							}
 						}
 					}
-					else if (edata.left.waiting_index < 0) {
-						if (!queue.contains(&edata.left)) {
+					else if (edata.left->waiting_index < 0) {
+						if (!queue.contains(edata.left)) {
 							std::cout << "! move not in queue that is contractable, not blocked and not waiting: left move for " << *e << std::endl;
 							correct_state = false;
 						}
 					}
 					else {
-						if (pdata.left_waiting[edata.left.waiting_index] != &edata.left) {
+						if (pdata.left_waiting[edata.left->waiting_index] != edata.left) {
 							std::cout << "! move is waiting, but not in waiting list: left move for " << *e << std::endl;
 							correct_state = false;
 						}
 					}
 				}
 				else {
-					if (queue.contains(&edata.left)) {
+					if (queue.contains(edata.left)) {
 						std::cout << "! move in queue that is not contractable: left move for " << *e << std::endl;
 						correct_state = false;
 					}
 				}
 
 				// right check
-				if (edata.right.contractable()) {
-					if (edata.right.is_blocked()) {
-						if (queue.contains(&edata.right)) {
+				if (edata.right->contractable()) {
+					if (edata.right->is_blocked()) {
+						if (queue.contains(edata.right)) {
 							std::cout << "! move in queue that is blocked: right move for " << *e << std::endl;
 							correct_state = false;
 						}
 
-						for (Edge_handle b : edata.right.blocked_by) {
+						for (Edge_handle b : edata.right->blocked_by) {
 							Edge_data& bdata = data_traits.data(b);
-							if (std::find(bdata.blocking.begin(), bdata.blocking.end(), &edata.right) == bdata.blocking.end()) {
+							if (std::find(bdata.blocking.begin(), bdata.blocking.end(), edata.right) == bdata.blocking.end()) {
 								std::cout << "! right move for edge " << *e << " says its blocked by edge" << *b << ", but is not in its blocking list" << std::endl;
 								correct_state = false;
 							}
 						}
 					}
-					else if (edata.right.waiting_index < 0) {
-						if (!queue.contains(&edata.right)) {
+					else if (edata.right->waiting_index < 0) {
+						if (!queue.contains(edata.right)) {
 							std::cout << "! move not in queue that is contractable, not blocked and not waiting: right move for " << *e << std::endl;
 							correct_state = false;
 						}
 					}
 					else {
-						if (pdata.right_waiting[edata.right.waiting_index] != &edata.right) {
+						if (pdata.right_waiting[edata.right->waiting_index] != edata.right) {
 							std::cout << "! move is waiting, but not in waiting list: right move for " << *e << std::endl;
 							correct_state = false;
 						}
 					}
 				}
 				else {
-					if (queue.contains(&edata.right)) {
+					if (queue.contains(edata.right)) {
 						std::cout << "! move in queue that is not contractable: right move for " << *e << std::endl;
 						correct_state = false;
 					}
 				}
 
 				// combo check
-				if (edata.combo.is_executable()) {
-					if (edata.combo.is_blocked()) {
-						if (queue.contains(&edata.combo)) {
+				if (edata.combo->is_executable()) {
+					if (edata.combo->is_blocked()) {
+						if (queue.contains(edata.combo)) {
 							std::cout << "! move in queue that is blocked: combo move for " << *e << std::endl;
 							correct_state = false;
 						}
 
-						for (Edge_handle b : edata.combo.blocked_by) {
+						for (Edge_handle b : edata.combo->blocked_by) {
 							Edge_data& bdata = data_traits.data(b);
-							if (std::find(bdata.blocking.begin(), bdata.blocking.end(), &edata.combo) == bdata.blocking.end()) {
+							if (std::find(bdata.blocking.begin(), bdata.blocking.end(), edata.combo) == bdata.blocking.end()) {
 								std::cout << "! combo move for edge " << *e << " says its blocked by edge" << *b << ", but is not in its blocking list" << std::endl;
 								correct_state = false;
 							}
 						}
 					}
 					else {
-						if (!queue.contains(&edata.combo)) {
+						if (!queue.contains(edata.combo)) {
 							std::cout << "! move not in queue that is movable and not blocked: combo move for " << *e << std::endl;
 							correct_state = false;
 						}
 					}
 				}
 				else {
-					if (queue.contains(&edata.combo)) {
+					if (queue.contains(edata.combo)) {
 						std::cout << "! move in queue that is not movable: combo move for " << *e << std::endl;
 						correct_state = false;
 					}
