@@ -148,7 +148,7 @@ void KSBBSimplifier::runToComplexity(const int k, std::optional<std::function<vo
 	std::optional<std::function<bool()>> cancelled) {
 	if (hasResult()) {
 		clearPostprocessed();
-		m_state->runToComplexity(k);
+		m_state->runToComplexity(k, progress, cancelled);
 	}
 }
 
