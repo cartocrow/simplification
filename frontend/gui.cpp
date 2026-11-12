@@ -317,6 +317,29 @@ void SimplificationGUI::addSimplifyTab() {
 	complexitySlider->setMinimum(0);
 	layout->addWidget(complexitySlider);
 
+	auto initAlg = [this](Simplifier* alg) {
+		QProgressDialog progress("Initializing", nullptr, 0, 2, this);
+		progress.setWindowModality(Qt::WindowModal);
+		progress.setMinimumDuration(1000);
+		progress.setValue(1);
+
+		if (preprocessed == nullptr) {
+			alg->initialize(input, depthSpin->value());
+		}
+		else {
+			alg->initialize(preprocessed, depthSpin->value());
+		}
+
+		progress.setValue(2);
+
+		int c = alg->getComplexity();
+		desiredComplexity->setMaximum(c);
+		desiredComplexity->setValue(c);
+		complexitySlider->setMaximum(c);
+		complexitySlider->setValue(c);
+		updatePaintings();
+		};
+
 	auto runAlg = [this](Simplifier* alg, int target) {
 
 		int start = alg->getComplexity();
@@ -346,76 +369,33 @@ void SimplificationGUI::addSimplifyTab() {
 
 		desiredComplexity->setValue(alg->getComplexity());
 		complexitySlider->setValue(alg->getComplexity());
-		m_renderer->repaint();
+		m_renderer->update();
 		};
 
-	connect(initButton, &QPushButton::clicked, [this]() {
-		Simplifier* alg = algorithms[algorithmSelector->currentIndex()];
+	connect(initButton, &QPushButton::clicked, [this, initAlg]() {
 		if (input != nullptr) {
 
-			QProgressDialog progress("Initializing", nullptr, 0, 2, this);
-			progress.setWindowModality(Qt::WindowModal);
-			progress.setMinimumDuration(1000);
-			progress.setValue(1);
-
-			if (preprocessed == nullptr) {
-				alg->initialize(input, depthSpin->value());
-			}
-			else {
-				alg->initialize(preprocessed, depthSpin->value());
-			}
-
-			progress.setValue(2);
-
-			int c = alg->getComplexity();
-			desiredComplexity->setMaximum(c);
-			desiredComplexity->setValue(c);
-			complexitySlider->setMaximum(c);
-			complexitySlider->setValue(c);
-			updatePaintings();
+			Simplifier* alg = algorithms[algorithmSelector->currentIndex()];
+			initAlg(alg);
 		}
 		});
 
-	connect(initAndRunButton, &QPushButton::clicked, [this, runAlg]() {
-		Simplifier* alg = algorithms[algorithmSelector->currentIndex()];
-		cartocrow::StopwatchPool pool("Init & run");
+	connect(initAndRunButton, &QPushButton::clicked, [this, initAlg, runAlg]() {
 		if (input != nullptr) {
+			Simplifier* alg = algorithms[algorithmSelector->currentIndex()];
+			cartocrow::StopwatchPool pool(alg->name());
 
-			QProgressDialog progress("Initializing", nullptr, 0, 2, this);
-			progress.setWindowModality(Qt::WindowModal);
-			progress.setMinimumDuration(1000);
-			progress.setValue(1);
-
-			auto& timer = pool.get("init");
-			timer.start();
-			if (preprocessed == nullptr) {
-				alg->initialize(input, depthSpin->value());
-			}
-			else {
-				alg->initialize(preprocessed, depthSpin->value());
-			}
+			auto& timer = pool.get("init").start();
+			initAlg(alg);
 			timer.stop();
 
-			progress.setValue(2);
-
-			int c = alg->getComplexity();
-			desiredComplexity->setMaximum(c);
-			desiredComplexity->setValue(c);
-			complexitySlider->setMaximum(c);
-			complexitySlider->setValue(c);
-
-
-			auto& timer2 = pool.get("run");
-			timer2.start();
-
+			auto& timer2 = pool.get("run").start();
 			if (alg->hasResult()) {
 				runAlg(alg, 1);
 			}
 			timer2.stop();
 
 			pool.printAndClear();
-
-			updatePaintings();
 		}
 		});
 

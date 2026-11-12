@@ -4,7 +4,7 @@
 
 namespace cartocrow::simplification::em {
 
-	inline Debug<2> debug; // disabled debugging output
+	inline Debug<0> debug;
 
 	template<typename Edge_handle>
 	inline Edge_handle safe_next(Edge_handle e) {
