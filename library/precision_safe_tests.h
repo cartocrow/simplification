@@ -23,6 +23,13 @@ namespace cartocrow::safe_test {
 		return close(a.x(), b.x()) && close(a.y(), b.y());
 	}
 
+	inline bool same_vector(const Vector<Exact> a, const Vector<Exact> b) {
+		return a == b;
+	}
+	inline bool same_vector(const Vector<Inexact> a, const Vector<Inexact> b) {
+		return close(a.x(), b.x()) && close(a.y(), b.y());
+	}
+
 	inline bool aligned_vectors(const Vector<Exact> a, const Vector<Exact> b) {
 		return a.direction() == b.direction();
 	}
