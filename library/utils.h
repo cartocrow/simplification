@@ -241,7 +241,7 @@ namespace cartocrow::simplification::utils {
 			if (d < -M_EPSILON) {
 				return -1;
 			}
-			else if (d < M_EPSILON) {
+			else if (d < 0) {
 				return -b / (2 * a);
 			}
 			else {

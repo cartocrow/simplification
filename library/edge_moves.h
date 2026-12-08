@@ -139,7 +139,6 @@ namespace cartocrow::simplification::em {
 
 			if (next_exclude != nullptr) {
 				if (exclude != nullptr) {
-					assert(contract);
 					// convex quad, just make sure candidate is not aligned with edge itself
 					Vector<Kernel> dir_edge(this->edge->curve());
 					Vector<Kernel> dir_cand(candidate->curve());
