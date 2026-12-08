@@ -152,7 +152,7 @@ void PVWSimplifier::runToComplexity(const int k, std::optional<std::function<voi
 	std::optional<std::function<bool()>> cancelled) {
 	if (hasResult()) {
 		clearPostprocessed();
-		m_state->runToComplexity(k);
+		m_state->runToComplexity(k, progress, cancelled);
 	}
 }
 

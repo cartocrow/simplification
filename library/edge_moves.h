@@ -4,7 +4,7 @@
 
 namespace cartocrow::simplification::em {
 
-	inline Debug<-1> debug; // disabled debugging output
+	inline Debug<-1> debug; // 0 = reach; 1 = operation naming; 2 = operation details; 3 = move update details
 
 	template<typename Edge_handle>
 	inline Edge_handle safe_next(Edge_handle e) {
@@ -139,7 +139,6 @@ namespace cartocrow::simplification::em {
 
 			if (next_exclude != nullptr) {
 				if (exclude != nullptr) {
-					assert(contract);
 					// convex quad, just make sure candidate is not aligned with edge itself
 					Vector<Kernel> dir_edge(this->edge->curve());
 					Vector<Kernel> dir_cand(candidate->curve());
@@ -630,22 +629,40 @@ namespace cartocrow::simplification::em {
 
 		std::optional<std::pair<Point<Kernel>, Point<Kernel>>> end_positions_for(const Number<Kernel> area) const {
 
-			Vector<Inexact> movedir = move_direction();
-			Number<Inexact> len = base_length();
-			Number<Inexact> end_len = end_length();
-			Vector<Inexact> startTrackVec = approximate(source_move());
-			Vector<Inexact> endTrackVec = approximate(target_move());
-			Number<Inexact> lim_dist = CGAL::scalar_product(movedir, endTrackVec);
-			Number<Inexact> r = (end_len - len) / lim_dist;
-
-			// movearea = d * (len + d * r / 2)
-			//          = d * len + d^2 * r/2
-			Number<Inexact> d = utils::solveQuadraticEquationForSmallestPositive(r / 2.0, len, -approximate(area));
-			if (d <= 0) {
+			Number<Kernel> max = swept_area();
+			if (safe_test::close(area, max)) {
+				return std::pair<Point<Kernel>, Point<Kernel>>(source_destination(), target_destination());
+			}
+			else if (area > max) {
 				return std::nullopt;
 			}
-			Number<Inexact> ratio = CGAL::min(1.0, d / lim_dist);
-			return std::pair<Point<Kernel>, Point<Kernel>>(source() + convert_kernel<Kernel>(ratio * startTrackVec), target() + convert_kernel<Kernel>(ratio * endTrackVec));
+
+			Vector<Kernel> base = target() - source();
+			Vector<Kernel> src_move = source_move();
+			Vector<Kernel> tar_move = target_move();
+
+			// area of the parallellogram if tarmove was actually same as srcmove
+			Number<Kernel> par_area = CGAL::abs(CGAL::determinant(src_move, base)); 
+
+			Number<Kernel> ratio;
+			if (safe_test::same_vector(src_move, tar_move)) {
+				// they are the same, so moving less just reduces swept area linearly
+				ratio = area / par_area;
+			}
+			else {
+				// the triangle that is the difference between the parallellogram mentioned above and the actual trapezoid
+				// the base of this triangle is (tarmove - srcmove) * base / baselength
+				// its height of this triangle == the height of the parallellogram
+				//   so, pararea / baselength. 
+				// so, the compensation triangle has area 1/2 * height * trianglebase = 1/2 * pararea * <(tarmove-srcmove) * base> / baselength^2
+				// the latter is simply the innerproduct of base with itself
+				Number<Kernel> trap_compensate = par_area * CGAL::scalar_product(tar_move - src_move, base) / (2 * CGAL::scalar_product(base, base)); 
+
+				Number<Inexact> ratio_inexact = utils::solveQuadraticEquationForSmallestPositive(approximate(trap_compensate), approximate(par_area), -approximate(area));
+				ratio = convert_kernel<Kernel>(ratio_inexact);
+			}
+
+			return std::pair<Point<Kernel>, Point<Kernel>>(source() + ratio * src_move, target() + ratio * tar_move);
 		}
 	};
 
@@ -663,7 +680,7 @@ namespace cartocrow::simplification::em {
 		Polygon<Kernel> prev_swept;
 		Polygon<Kernel> next_swept;
 		bool remove_self, merge_across;
-		bool prev_partial, next_partial;
+		bool prev_contract, next_contract;
 
 		bool is_single() const override {
 			return false;
@@ -671,8 +688,8 @@ namespace cartocrow::simplification::em {
 
 		bool is_blocked_by(Edge_handle candidate) const {
 
-			return prev_move->is_blocked_by(candidate, prev_swept, !prev_partial)
-				|| next_move->is_blocked_by(candidate, next_swept, !next_partial);
+			return prev_move->is_blocked_by(candidate, prev_swept, prev_contract)
+				|| next_move->is_blocked_by(candidate, next_swept, next_contract);
 		}
 
 		Point<Kernel> prev_source_destination() {
@@ -693,6 +710,8 @@ namespace cartocrow::simplification::em {
 
 		template<class DT>
 		void update(DT& data_traits) {
+
+			debug[3] << "Updating combo: " << *this->edge << std::endl;
 
 			size_t edgeindex = this->edge->graph_index();
 
@@ -732,123 +751,149 @@ namespace cartocrow::simplification::em {
 				return;
 			}
 
-			// TODO: reduce approximate use?
-
 			// now, determine how far both need to move until the common edge vanishes
-			Vector<Inexact> edgedir = approximate(this->edge->target()->point() - this->edge->source()->point());
-			Number<Inexact> edge_length = std::sqrt(edgedir.squared_length());
-			edgedir /= edge_length;
+			Number<Kernel> ns, ps;
+			bool has_meet_point;
+			{
+				// ps is the "scaling" / fraction to be moved of the prev trapezoid (0 < ps <= 1)
+				// ns is the "scaling" / fraction to be moved of the next trapezoid (0 < ns <= 1)
+				// the swept areas must match:
+				//    prev_area = A ps^2 + B ps = X ns^2 + Y ns = next_area
+				//    for definition, see SingleMove::end_positions_for -> A,X == trap_compensate, B,Y == par_area
+				// together, they must span the edge
+				//    ps * prev_target_move - ns * next_source_move = edge_target - edge_source
+				//    ps * ptmx - ns * nsmx = etx - esx = dx
+				//    ps = (dx + ns * nsmx) / ptmx    NB: only works if ptmx != 0, use y if it is
+				// so, derive
+				//    A ps^2 + B ps = X ns^2 + Y ns
+				//    A ((dx + ns * nsmx) / ptmx)^2 + B ((dx + ns * nsmx) / ptmx) = X ns^2 + Y ns
+				//    A (dx + ns * nsmx)^2 + B (dx + ns * nsmx) * ptmx = X * ptmx^2 * ns^2 + Y * ptxm^2 * ns
+				//    A nsmx ns^2 + A dx^2 + 2 A dx nsmx ns + B ptmx dx + B nsmx ptmx ns = X ptmx^2 ns^2 + Y ptxm^2 ns
+				//    (A nsmx - X ptmx^2) ns^2 + (2 A dx nsmx + B nsmx ptmx - Y ptxm^2) ns + (B ptmx dx + A dx^2) = 0
+				Vector<Kernel> prev_src_move = prev_move->source_move();
+				Vector<Kernel> prev_tar_move = prev_move->target_move();
+				Vector<Kernel> prev_base = prev->target()->point() - prev->source()->point();
+				Number<Kernel> B = CGAL::abs(CGAL::determinant(prev_tar_move, prev_base));
+				Number<Kernel> A = B * CGAL::scalar_product(prev_tar_move - prev_src_move, prev_base) / (2 * CGAL::scalar_product(prev_base, prev_base));
 
-			Vector<Inexact> prev_movedir = prev_move->move_direction();
-			Number<Inexact> prev_len = prev_move->base_length();
-			Number<Inexact> prev_len_end = prev_move->end_length();
-			Vector<Inexact> prev_common_vector = approximate(prev_move->target_move());
-			Number<Inexact> prev_s = 1.0 / CGAL::scalar_product(edgedir, prev_movedir); // NB: signswap between sides
-			Number<Inexact> prev_lim_dist = CGAL::scalar_product(prev_movedir, prev_common_vector);
-			Number<Inexact> prev_r = (prev_len_end - prev_len) / prev_lim_dist;
+				Vector<Kernel> next_src_move = next_move->source_move();
+				Vector<Kernel> next_tar_move = next_move->target_move();
+				Vector<Kernel> next_base = next->target()->point() - next->source()->point();
+				Number<Kernel> Y = CGAL::abs(CGAL::determinant(next_tar_move, next_base));
+				Number<Kernel> X = Y * CGAL::scalar_product(next_tar_move - next_src_move, next_base) / (2 * CGAL::scalar_product(next_base, next_base));
 
-			Vector<Inexact> next_movedir = next_move->move_direction();
-			Number<Inexact> next_len = next_move->base_length();
-			Number<Inexact> next_len_end = next_move->end_length();
-			Vector<Inexact> next_common_vector = approximate(next_move->source_move());
-			Number<Inexact> next_s = -1.0 / CGAL::scalar_product(edgedir, next_movedir); // NB: signswap between sides
-			Number<Inexact> next_lim_dist = CGAL::scalar_product(next_movedir, next_common_vector);
-			Number<Inexact> next_r = (next_len_end - next_len) / next_lim_dist;
+				Number<Kernel> ptmx, nsmx, dx;
+				if (safe_test::close(prev_tar_move.x(), 0)) {
+					// use y instead
+					debug[3] << " using y-based x-vars" << std::endl;
+					ptmx = prev_tar_move.y();
+					nsmx = next_src_move.y();
+					dx = (next->source()->point() - prev->target()->point()).y();
+				}
+				else {
+					ptmx = prev_tar_move.x();
+					nsmx = next_src_move.x();
+					dx = (next->source()->point() - prev->target()->point()).x();
+				}
+				// approximate to solve the quadratic equation
+				Number<Inexact> a = approximate(A * nsmx - X * ptmx * ptmx);
+				Number<Inexact> b = approximate(2 * A * dx * nsmx + B * nsmx * ptmx - Y * ptmx * ptmx);
+				Number<Inexact> c = approximate(B * ptmx * dx + A * dx * dx);
 
-			// edge left/right of length _len expands at rate _r, covering the common edge at rate _s
-			// so, moving a distance _d sweeps area
-			//    _d * (_len + _d * _r / 2)
-			// and covers the common edge for
-			//    _d * _s;
-			//
-			// we need the swept areas to match, and the common edge to be fully covered
-			//    p_d * p_s + n_d * n_s = e_len
-			//    p_d * (p_len + p_d * p_r / 2) = n_d * (n_len + n_d * n_r / 2)
-			// the former gives
-			//    p_d = (e_len - n_d * n_s) / p_s
-			// substituting in the latter and rewriting to quadratic form
-			//     n_d^2 * (n_s ^ 2 * p_r / (2 * p_s ^ 2) - n_r / 2)
-			//     + n_d (- n_s * p_len / p_s - e_len *  n_s * p_r / p_s^2 - n_len)
-			//     + (e_len * p_len / p_s + e_len^2 * p_r / (2 * p_s^2)  )
-			//     = 0
-			// find smallest positive solution for n_d
-			Number<Inexact> a = prev_r * next_s * next_s / (2 * prev_s * prev_s) - next_r / 2.0;
-			Number<Inexact> b = -prev_len * next_s / prev_s - next_len - prev_r * next_s * edge_length / (prev_s * prev_s);
-			Number<Inexact> c = prev_len * edge_length / prev_s + prev_r * edge_length * edge_length / (2 * prev_s * prev_s);
+				debug[3] << " prev vars, A = " << A << ", B = " << B << std::endl;
+				debug[3] << " next vars, X = " << X << ", Y = " << Y << std::endl;
+				debug[3] << " edge vars, ptmx = " << ptmx << ", nsmx = " << nsmx << ", dx = " << dx << std::endl;
+				debug[3] << " solving with a = " << a << ", b = " << b << ", c = " << c << std::endl;
 
-			Number<Inexact> next_d;
-			if (safe_test::close(a, 0) && safe_test::close(b, 0) && safe_test::close(c, 0)) {
-				// we'll get division by zero / NaNs... but if c is also zero, then things just line up perfectly...
-				next_d = next_lim_dist;
+				if (safe_test::close(a, 0) && safe_test::close(b, 0) && safe_test::close(c, 0)) {
+					// we'll get division by zero / NaNs... but if c is also zero, then things just line up perfectly...
+					ns = 1;
+					has_meet_point = true;
+				}
+				else {
+					ns = convert_kernel<Kernel>(utils::solveQuadraticEquationForSmallestPositive(a, b, c)); // NB: will be <= 0 if there is no positive solution
+					has_meet_point = ns > 0;
+				}
+				ps = (dx + ns * nsmx) / ptmx;
 			}
-			else {
-				next_d = utils::solveQuadraticEquationForSmallestPositive(a, b, c); // NB: will be <= 0 if there is no positive solution
-			}
-			Number<Inexact> prev_d = (edge_length - next_d * next_s) / prev_s;
+			debug[3] << " has_meet_point = " << has_meet_point << std::endl;
+			debug[3] << " ns = " << ns << std::endl;
+			debug[3] << " ps = " << ps << std::endl;
 
-			// we need to make sure that after the move, no (approximately) zero-length edges remain
-			// there are a couple of cases to consider:
-			// if _d > _lim_dist, then the move contracts before the edges meet
-			// if _d = _lim_dist, then the move contracts as the edges meet
-			// if _d < _lim_dist, then the move only has to do a partial move, for the edges to meet
-			// now, if ONE of the edges contracts before meeting, then this effectively is just a pair of edge moves
-			// otherwise, we need to account for the meeting point, and the possibility of either move still contracting
+			Point<Kernel> meeting_point;
+			bool prev_can_meet, next_can_meet;
+			if (has_meet_point) {
+				meeting_point = this->edge->target()->point() + ns * next_move->source_move();
+
+				// we need to make sure that after the move, no (approximately) zero-length edges remain
+				// there are a couple of cases to consider, let D be the destination of the vertex moving along the common edge
+				// if meeting point is after D, then the move contracts before the edges meet
+				// if meeting point = D, then the move contracts as the edges meet
+				// if meeting point is before D, then the move only has to do a partial move, for the edges to meet
+				// now, if ONE of the edges contracts before meeting, then this effectively is just a pair of edge moves
+				// otherwise, we need to account for the meeting point, and the possibility of either move still contracting
+
+				if (safe_test::same_point(meeting_point, next_move->source_destination())) {
+					// contract as the edges meet
+					debug[3] << " next contracts as edges meet" << std::endl;
+					next_contract = true;
+					next_can_meet = true;
+				}
+				else if (CGAL::squared_distance(meeting_point, this->edge->target()->point()) >
+					CGAL::squared_distance(next_move->source_destination(), this->edge->target()->point())) {
+					// meeting point beyond the contraction
+					debug[3] << " next contracts first" << std::endl;
+					next_contract = true;
+					next_can_meet = false;
+				}
+				else {
+					// meeting point before contraction
+					debug[3] << " next does not contract" << std::endl;
+					next_contract = false;
+					next_can_meet = true;
+				}
+
+				if (safe_test::same_point(meeting_point, prev_move->target_destination())) {
+					// contract as the edges meet
+					debug[3] << " prev contracts as edges meet" << std::endl;
+					prev_contract = true;
+					prev_can_meet = true;
+				}
+				else if (CGAL::squared_distance(meeting_point, this->edge->source()->point()) >
+					CGAL::squared_distance(prev_move->target_destination(), this->edge->source()->point())) {
+					// meeting point beyond the contraction
+					debug[3] << " prev contracts first" << std::endl;
+					prev_contract = true;
+					prev_can_meet = false;
+				}
+				else {
+					// meeting point before contraction
+					debug[3] << " prev does not contract" << std::endl;
+					prev_contract = false;
+					prev_can_meet = true;
+				}
+			}
+						
 			prev_swept = prev_move->swept;
 			next_swept = next_move->swept;
 
-			if (next_d <= 0 || prev_d > prev_lim_dist + M_EPSILON || next_d > next_lim_dist + M_EPSILON) {
+			if (!has_meet_point || prev_contract || next_contract) {
 				// just a pair
 
-				Number<Kernel> prev_area = CGAL::abs(prev_move->swept.area());
-				Number<Kernel> next_area = CGAL::abs(next_move->swept.area());
-				if (prev_area < next_area) {
-					// prev contracts
-					if (!prev_move->contractable()) {
-						executable = false;
-						return;
-					}
-					prev_partial = false;
+				debug[3] << " treating as pair" << std::endl;
+				Number<Kernel> area = CGAL::min(prev_move->swept_area(), next_move->swept_area());
 
-					// and possibly next
-					auto startend = next_move->end_positions_for(prev_area);
-					if (!startend || safe_test::same_point(next_swept[0], startend->first)) {
-						if (!next_move->contractable()) {
-							executable = false;
-							return;
-						}
-						next_partial = false;
-					}
-					else {
-						next_partial = true;
-						next_swept[0] = startend->first;
-						if (next_swept.size() < 4) {
-							next_swept.push_back(startend->second);
-						}
-						else {
-							next_swept[3] = startend->second;
-						}
-					}
-
-				}
-				else {
-					// next contract
-					if (!next_move->contractable()) {
-						executable = false;
-						return;
-					}
-					next_partial = false;
-
-					// and possibly prev
-					auto startend = prev_move->end_positions_for(next_area);
-					if (!startend || safe_test::same_point(prev_swept[0], startend->first)) {
+				{ // configure prev move
+					auto startend = prev_move->end_positions_for(area);
+					if (!startend || safe_test::same_point(prev_move->target_destination(), startend->second)) {
 						if (!prev_move->contractable()) {
 							executable = false;
 							return;
 						}
-						prev_partial = false;
+						prev_contract = true;
 					}
 					else {
-						prev_partial = true;
+						prev_contract = false;
 						prev_swept[0] = startend->first;
 						if (prev_swept.size() < 4) {
 							prev_swept.push_back(startend->second);
@@ -859,54 +904,72 @@ namespace cartocrow::simplification::em {
 					}
 				}
 
+				{ // configure next move
+					auto startend = next_move->end_positions_for(area);
+					if (!startend || safe_test::same_point(next_move->source_destination(), startend->first)) {
+						if (!next_move->contractable()) {
+							executable = false;
+							return;
+						}
+						next_contract = true;
+					}
+					else {
+						next_contract = false;
+						next_swept[0] = startend->first;
+						if (next_swept.size() < 4) {
+							next_swept.push_back(startend->second);
+						}
+						else {
+							next_swept[3] = startend->second;
+						}
+					}
+				}
+
 				// handling precision issues: if one is trying to remove the common edge, we should just let it be handled by the combined move
-				remove_self = (!prev_partial && prev_move->remove_next) || (!next_partial && next_move->remove_previous);
+				remove_self = (prev_contract && prev_move->remove_next) || (next_contract && next_move->remove_previous);
 			}
 			else {
+
+				debug[3] << " proper combo" << std::endl;
+				// NB: this must be initialized, since has_meet_point must be true in this branch
+				if (!prev_can_meet || !next_can_meet) {
+					executable = false;
+					return;
+				}
+
 				// construct the meeting point
 				remove_self = true;
 
-				Number<Kernel> prev_ratio = convert_kernel<Kernel>(CGAL::min(1.0, prev_d / prev_lim_dist));
-				Point<Kernel> merge_point = this->edge->source()->point() + prev_ratio * convert_kernel<Kernel>(prev_common_vector);
-				Point<Kernel> prev_other_end = prev_move->swept[1] + prev_ratio * prev_move->source_move();
-
-				//std::cout << " meeting point " << merge_point << std::endl;
-				prev_partial = !safe_test::same_point(merge_point, prev_swept[prev_swept.size() == 3 ? 0 : 3])
-					&& !safe_test::same_point(merge_point, prev_other_end)
-					&& !safe_test::same_point(prev_other_end, prev_move->source_destination());
-				if (prev_partial) {
-					prev_swept[0] = prev_other_end;
+				if (prev_contract) {
+					if (!prev_move->contractable()) {
+						executable = false;
+						return;
+					}
+				} else {
+					prev_swept[0] = prev_move->source() + ps * prev_move->source_move();
 					if (prev_swept.size() < 4) {
-						prev_swept.push_back(merge_point);
+						prev_swept.push_back(meeting_point);
 					}
 					else {
-						prev_swept[3] = merge_point;
+						prev_swept[3] = meeting_point;
 					}
 				}
-				else if (!prev_move->contractable()) {
-					executable = false;
-					return;
+
+				if (next_contract) {
+					if (!next_move->contractable()) {
+						executable = false;
+						return;
+					}
 				}
-
-				Number<Kernel> next_ratio = convert_kernel<Kernel>(CGAL::min(1.0, next_d / next_lim_dist));
-				Point<Kernel> next_other_end = next_move->swept[2] + next_ratio * next_move->target_move();
-
-				next_partial = !safe_test::same_point(merge_point, next_swept[0])
-					&& !safe_test::same_point(merge_point, next_other_end)
-					&& !safe_test::same_point(next_other_end, next_move->target_destination());
-				if (next_partial) {
-
-					next_swept[0] = merge_point;
+				else {
+					next_swept[0] = meeting_point;
+					Point<Kernel> other = next_move->target() + ns * next_move->target_move();
 					if (next_swept.size() < 4) {
-						next_swept.push_back(next_other_end);
+						next_swept.push_back(other);
 					}
 					else {
-						next_swept[3] = next_other_end;
+						next_swept[3] = other;
 					}
-				}
-				else if (!next_move->contractable()) {
-					executable = false;
-					return;
 				}
 			}
 
@@ -936,8 +999,8 @@ namespace cartocrow::simplification::em {
 				merge_across = false;
 			}
 
-			int reduc = prev_partial ? -prev_move->increase_on_move() : prev_move->decrease_on_contract();
-			reduc += next_partial ? -next_move->increase_on_move() : next_move->decrease_on_contract();
+			int reduc = prev_contract ? prev_move->decrease_on_contract() : -prev_move->increase_on_move();
+			reduc += next_contract ? next_move->decrease_on_contract() : -next_move->increase_on_move();
 			if (remove_self) reduc++;
 			if (merge_across) reduc++;
 
@@ -1239,102 +1302,102 @@ namespace cartocrow::simplification::em {
 				Path_data& pdata = data_traits.data(e->path());
 
 				// left check
-				if (edata.left.contractable()) {
-					if (edata.left.is_blocked()) {
-						if (queue.contains(&edata.left)) {
+				if (edata.left->contractable()) {
+					if (edata.left->is_blocked()) {
+						if (queue.contains(edata.left)) {
 							std::cout << "! move in queue that is blocked: left move for " << *e << std::endl;
 							correct_state = false;
 						}
 
-						for (Edge_handle b : edata.left.blocked_by) {
+						for (Edge_handle b : edata.left->blocked_by) {
 							Edge_data& bdata = data_traits.data(b);
-							if (std::find(bdata.blocking.begin(), bdata.blocking.end(), &edata.left) == bdata.blocking.end()) {
+							if (std::find(bdata.blocking.begin(), bdata.blocking.end(), edata.left) == bdata.blocking.end()) {
 								std::cout << "! left move for edge " << *e << " says its blocked by edge" << *b << ", but is not in its blocking list" << std::endl;
 								correct_state = false;
 							}
 						}
 					}
-					else if (edata.left.waiting_index < 0) {
-						if (!queue.contains(&edata.left)) {
+					else if (edata.left->waiting_index < 0) {
+						if (!queue.contains(edata.left)) {
 							std::cout << "! move not in queue that is contractable, not blocked and not waiting: left move for " << *e << std::endl;
 							correct_state = false;
 						}
 					}
 					else {
-						if (pdata.left_waiting[edata.left.waiting_index] != &edata.left) {
+						if (pdata.left_waiting[edata.left->waiting_index] != edata.left) {
 							std::cout << "! move is waiting, but not in waiting list: left move for " << *e << std::endl;
 							correct_state = false;
 						}
 					}
 				}
 				else {
-					if (queue.contains(&edata.left)) {
+					if (queue.contains(edata.left)) {
 						std::cout << "! move in queue that is not contractable: left move for " << *e << std::endl;
 						correct_state = false;
 					}
 				}
 
 				// right check
-				if (edata.right.contractable()) {
-					if (edata.right.is_blocked()) {
-						if (queue.contains(&edata.right)) {
+				if (edata.right->contractable()) {
+					if (edata.right->is_blocked()) {
+						if (queue.contains(edata.right)) {
 							std::cout << "! move in queue that is blocked: right move for " << *e << std::endl;
 							correct_state = false;
 						}
 
-						for (Edge_handle b : edata.right.blocked_by) {
+						for (Edge_handle b : edata.right->blocked_by) {
 							Edge_data& bdata = data_traits.data(b);
-							if (std::find(bdata.blocking.begin(), bdata.blocking.end(), &edata.right) == bdata.blocking.end()) {
+							if (std::find(bdata.blocking.begin(), bdata.blocking.end(), edata.right) == bdata.blocking.end()) {
 								std::cout << "! right move for edge " << *e << " says its blocked by edge" << *b << ", but is not in its blocking list" << std::endl;
 								correct_state = false;
 							}
 						}
 					}
-					else if (edata.right.waiting_index < 0) {
-						if (!queue.contains(&edata.right)) {
+					else if (edata.right->waiting_index < 0) {
+						if (!queue.contains(edata.right)) {
 							std::cout << "! move not in queue that is contractable, not blocked and not waiting: right move for " << *e << std::endl;
 							correct_state = false;
 						}
 					}
 					else {
-						if (pdata.right_waiting[edata.right.waiting_index] != &edata.right) {
+						if (pdata.right_waiting[edata.right->waiting_index] != edata.right) {
 							std::cout << "! move is waiting, but not in waiting list: right move for " << *e << std::endl;
 							correct_state = false;
 						}
 					}
 				}
 				else {
-					if (queue.contains(&edata.right)) {
+					if (queue.contains(edata.right)) {
 						std::cout << "! move in queue that is not contractable: right move for " << *e << std::endl;
 						correct_state = false;
 					}
 				}
 
 				// combo check
-				if (edata.combo.is_executable()) {
-					if (edata.combo.is_blocked()) {
-						if (queue.contains(&edata.combo)) {
+				if (edata.combo->is_executable()) {
+					if (edata.combo->is_blocked()) {
+						if (queue.contains(edata.combo)) {
 							std::cout << "! move in queue that is blocked: combo move for " << *e << std::endl;
 							correct_state = false;
 						}
 
-						for (Edge_handle b : edata.combo.blocked_by) {
+						for (Edge_handle b : edata.combo->blocked_by) {
 							Edge_data& bdata = data_traits.data(b);
-							if (std::find(bdata.blocking.begin(), bdata.blocking.end(), &edata.combo) == bdata.blocking.end()) {
+							if (std::find(bdata.blocking.begin(), bdata.blocking.end(), edata.combo) == bdata.blocking.end()) {
 								std::cout << "! combo move for edge " << *e << " says its blocked by edge" << *b << ", but is not in its blocking list" << std::endl;
 								correct_state = false;
 							}
 						}
 					}
 					else {
-						if (!queue.contains(&edata.combo)) {
+						if (!queue.contains(edata.combo)) {
 							std::cout << "! move not in queue that is movable and not blocked: combo move for " << *e << std::endl;
 							correct_state = false;
 						}
 					}
 				}
 				else {
-					if (queue.contains(&edata.combo)) {
+					if (queue.contains(edata.combo)) {
 						std::cout << "! move in queue that is not movable: combo move for " << *e << std::endl;
 						correct_state = false;
 					}
@@ -1830,8 +1893,8 @@ namespace cartocrow::simplification::em {
 
 			debug[1] << "Combo move " << *combo.edge << " for area " << combo.swept_area() << std::endl;
 
-			determineCheckout(*combo.prev_move, !combo.prev_partial);
-			determineCheckout(*combo.next_move, !combo.next_partial);
+			determineCheckout(*combo.prev_move, combo.prev_contract);
+			determineCheckout(*combo.next_move, combo.next_contract);
 			checkOut();
 
 			// perform
@@ -1842,19 +1905,19 @@ namespace cartocrow::simplification::em {
 				combo.prev_move->remove_next = false;
 				combo.next_move->remove_previous = false;
 			}
-			assert(combo.prev_partial || combo.next_partial || !combo.prev_move->remove_next || !combo.next_move->remove_previous); // cannot contract both ends and both remove the common edge?
+			assert(!combo.prev_contract || !combo.next_contract || !combo.prev_move->remove_next || !combo.next_move->remove_previous); // cannot contract both ends and both remove the common edge?
 
-			if (combo.prev_partial) {
-				move(*combo.prev_move, combo.prev_source_destination(), combo.prev_target_destination());
-			}
-			else {
+			if (combo.prev_contract) {
 				contract_move(*combo.prev_move);
 			}
-			if (combo.next_partial) {
-				move(*combo.next_move, combo.next_source_destination(), combo.next_target_destination());
+			else {
+				move(*combo.prev_move, combo.prev_source_destination(), combo.prev_target_destination());
+			}
+			if (combo.next_contract) {
+				contract_move(*combo.next_move);
 			}
 			else {
-				contract_move(*combo.next_move);
+				move(*combo.next_move, combo.next_source_destination(), combo.next_target_destination());
 			}
 			assert(graph.edge(combo.edge->graph_index()) == combo.edge); // if violated, something goes wrong with degeneracy handling above?
 

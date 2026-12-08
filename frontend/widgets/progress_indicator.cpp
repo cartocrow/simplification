@@ -1,6 +1,6 @@
 #include "progress_indicator.h"
 
-ProgressIndicator::ProgressIndicator(const std::string& header, const bool allow_cancel) : m_dialog(QString::fromStdString(header), "Stop", 0, 100) {
+ProgressIndicator::ProgressIndicator(const std::string& header, const bool allow_cancel) : m_dialog(QString::fromStdString(header), allow_cancel ? "Stop" : nullptr, 0, 100) {
 	if (!allow_cancel) {
 		m_dialog.setWindowFlags(m_dialog.windowFlags() & ~Qt::WindowCloseButtonHint);
 	}
